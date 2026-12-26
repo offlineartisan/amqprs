@@ -1,58 +1,59 @@
 use amqp_serde::types::{AmqpChannelId, ShortUint};
 
-const INITIAL_BIT_MASK: u8 = 0b1000_0000;
+const INITIAL_BIT_MASK: u64 = 1u64 << 63;
+
 pub(crate) struct ChannelIdRepository {
-    /// Each bit represent two states: 1: occupied, 0: free.
-    /// Real id is calculated by byte postion in Vec + bit postion in byte.
-    id_state: Vec<u8>,
+    /// Each bit represents two states: 1: occupied, 0: free.
+    /// Real id is calculated by word position in Vec + bit position in word (from MSB).
+    id_state: Vec<u64>,
+    /// Lower bound on the first word index that may still contain a free (0) bit.
+    /// Invariant: every word at index < next_free_word equals u64::MAX.
+    next_free_word: usize,
 }
 impl ChannelIdRepository {
     pub fn new(channel_max: ShortUint) -> Self {
         let len = match channel_max {
-            0 => 1 + (u16::MAX as usize - 1) / 8,
-            max => 1 + (max as usize - 1) / 8,
+            0 => 1 + (u16::MAX as usize - 1) / 64,
+            max => 1 + (max as usize - 1) / 64,
         };
 
         Self {
             id_state: vec![0; len],
+            next_free_word: 0,
         }
     }
 
-    fn is_free(&mut self, pos: usize, mask: u8) -> bool {
+    fn is_free(&self, pos: usize, mask: u64) -> bool {
         (mask & self.id_state[pos]) == 0
     }
 
-    fn set_occupied(&mut self, pos: usize, mask: u8) {
+    fn set_occupied(&mut self, pos: usize, mask: u64) {
         self.id_state[pos] |= mask;
     }
 
-    fn set_free(&mut self, pos: usize, mask: u8) {
+    fn set_free(&mut self, pos: usize, mask: u64) {
         self.id_state[pos] &= !mask;
     }
 
-    fn get_pos_mask(&self, id: AmqpChannelId) -> (usize, u8) {
-        let pos = (id as usize - 1) / 8;
-        let mask = INITIAL_BIT_MASK >> ((id - 1) % 8);
+    fn get_pos_mask(&self, id: AmqpChannelId) -> (usize, u64) {
+        let idx = (id - 1) as usize;
+        let pos = idx >> 6;
+        let mask = INITIAL_BIT_MASK >> (idx & 63);
         (pos, mask)
     }
 
     pub fn allocate(&mut self) -> AmqpChannelId {
-        let pos = self
-            .id_state
+        let rel = self.id_state[self.next_free_word..]
             .iter()
-            .position(|&v| v != 0b1111_1111)
+            .position(|&w| w != u64::MAX)
             .expect("id allocation never fail");
-        for i in 0..8 {
-            let mask = INITIAL_BIT_MASK >> i;
-            if self.is_free(pos, mask) {
-                // mark it as occupied
-                self.set_occupied(pos, mask);
-                // calculate the real id
-                let channel_id = pos as AmqpChannelId * 8 + i + 1;
-                return channel_id;
-            }
-        }
-        unreachable!("id allocation should always return");
+        let pos = self.next_free_word + rel;
+        let word = self.id_state[pos];
+        let bit = word.leading_ones() as usize;
+        let updated = word | (INITIAL_BIT_MASK >> bit);
+        self.id_state[pos] = updated;
+        self.next_free_word = if updated == u64::MAX { pos + 1 } else { pos };
+        (pos * 64 + bit + 1) as AmqpChannelId
     }
     /// true: OK, false: already released
     pub fn release(&mut self, id: AmqpChannelId) -> bool {
@@ -64,6 +65,9 @@ impl ChannelIdRepository {
             false
         } else {
             self.set_free(pos, mask);
+            if pos < self.next_free_word {
+                self.next_free_word = pos;
+            }
             true
         }
     }
@@ -178,5 +182,31 @@ mod tests {
             // id should be unique
             assert_eq!(true, ids.insert(id));
         }
+    }
+
+    #[test]
+    fn test_lowest_free_id_across_word_boundaries() {
+        let mut repo = ChannelIdRepository::new(256);
+        for expected in 1..=130 {
+            assert_eq!(repo.allocate(), expected);
+        }
+        // Release across multiple 64-bit word boundaries out of order.
+        assert!(repo.release(129));
+        assert!(repo.release(65));
+        assert!(repo.release(64));
+        assert!(repo.release(1));
+        assert!(!repo.release(64));
+
+        // Allocations must reclaim the lowest free ids in ascending order.
+        assert_eq!(repo.allocate(), 1);
+        assert_eq!(repo.allocate(), 64);
+        assert_eq!(repo.allocate(), 65);
+        assert_eq!(repo.allocate(), 129);
+        assert_eq!(repo.allocate(), 131);
+
+        // Interleave reserve ahead of next_free_word and ensure allocate skips it.
+        assert!(repo.reserve(132));
+        assert!(!repo.reserve(132));
+        assert_eq!(repo.allocate(), 133);
     }
 }
